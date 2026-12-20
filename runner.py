@@ -59,9 +59,36 @@ def post_progress(
     payload: dict[str, Any],
 ) -> None:
     try:
-        client.post(callback_url, json=payload, headers=headers, timeout=10.0)
-    except Exception:
-        pass  # Never crash the runner if one intermediate progress ping drops.
+        resp = client.post(callback_url, json=payload, headers=headers, timeout=10.0)
+        if resp.status_code >= 400:
+            step_info = f"step={payload.get('step_order')}" if payload.get("step_order") else f"run={payload.get('run_status')}"
+            print(f"[runner] progress callback rejected ({step_info}): HTTP {resp.status_code}", flush=True)
+    except Exception as exc:
+        print(f"[runner] progress callback failed: {type(exc).__name__}", flush=True)
+
+
+HTML_TAGS = frozenset(
+    {
+        "a", "article", "aside", "body", "button", "div", "footer", "form",
+        "h1", "h2", "h3", "h4", "h5", "h6", "header", "img", "input", "label",
+        "li", "main", "nav", "ol", "p", "section", "select", "span", "svg",
+        "table", "tbody", "td", "textarea", "th", "thead", "tr", "ul",
+    }
+)
+
+
+def normalize_selector(raw: str) -> str:
+    sel = raw.strip()
+    if not sel:
+        return sel
+    if sel.startswith("text="):
+        return sel if "visible=" in sel else f"{sel} >> visible=true"
+    if sel.lower() in HTML_TAGS:
+        return sel
+    css_markers = ("#", ".", "[", "]", "=", ">", ":", "(", ")", "/", "@", "*")
+    if not any(ch in sel for ch in css_markers):
+        return f"text={sel} >> visible=true"
+    return sel
 
 
 def run_step(page: Any, step: dict[str, Any], base_url: str, start_path: str, secrets: dict[str, str]) -> None:
@@ -83,31 +110,50 @@ def run_step(page: Any, step: dict[str, Any], base_url: str, start_path: str, se
         if resp is not None and resp.status >= 400:
             raise AssertionError(f"HTTP {resp.status} for {safe_url(target)}")
     elif st == "click":
-        page.locator(selector).first.click(timeout=timeout)
+        page.locator(normalize_selector(selector)).first.click(timeout=timeout)
     elif st == "enter_text":
-        page.locator(selector).first.fill(substitute(value, secrets), timeout=timeout)
+        page.locator(normalize_selector(selector)).first.fill(substitute(value, secrets), timeout=timeout)
     elif st == "select_option":
-        page.locator(selector).first.select_option(substitute(value, secrets), timeout=timeout)
+        page.locator(normalize_selector(selector)).first.select_option(substitute(value, secrets), timeout=timeout)
     elif st == "wait_for_element":
         state = str(config.get("state") or "visible")
-        page.locator(selector).first.wait_for(state=state, timeout=timeout)
+        page.locator(normalize_selector(selector)).first.wait_for(state=state, timeout=timeout)
     elif st == "verify_element_exists":
-        page.locator(selector).first.wait_for(state="visible", timeout=timeout)
+        page.locator(normalize_selector(selector)).first.wait_for(state="visible", timeout=timeout)
     elif st == "verify_text":
         exp = substitute(expected, secrets)
-        actual = page.locator(selector).first.inner_text(timeout=timeout) if selector else page.locator("body").inner_text(timeout=timeout)
-        if str(config.get("match_mode") or "contains").lower() == "equals":
-            if actual.strip() != exp.strip():
-                raise AssertionError(f"Expected exact text '{exp}'.")
-        elif exp.lower() not in actual.lower():
-            raise AssertionError(f"Expected text '{exp}' not found.")
+        mode = str(config.get("match_mode") or "contains").lower()
+        target_locator = (
+            page.locator(normalize_selector(selector)).first
+            if selector
+            else page.locator("body")
+        )
+        deadline = time.monotonic() + (timeout / 1000.0)
+        while True:
+            try:
+                actual = target_locator.inner_text(timeout=min(timeout, 2_000))
+            except Exception:
+                actual = ""
+            ok = actual.strip() == exp.strip() if mode == "equals" else exp.lower() in actual.lower()
+            if ok:
+                return
+            if time.monotonic() >= deadline:
+                if mode == "equals":
+                    raise AssertionError(f"Expected exact text '{exp}'.")
+                raise AssertionError(f"Expected text '{exp}' not found.")
+            time.sleep(0.25)
     elif st == "verify_url":
         exp = substitute(expected, secrets)
-        cur = str(page.url)
         mode = str(config.get("match_mode") or "contains").lower()
-        ok = cur == exp if mode == "equals" else (cur.startswith(exp) if mode == "starts_with" else exp in cur)
-        if not ok:
-            raise AssertionError(f"URL check failed ({mode}): expected '{exp}', got '{safe_url(cur)}'.")
+        deadline = time.monotonic() + (timeout / 1000.0)
+        while True:
+            cur = str(page.url)
+            ok = cur == exp if mode == "equals" else (cur.startswith(exp) if mode == "starts_with" else exp in cur)
+            if ok:
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"URL check failed ({mode}): expected '{exp}', got '{safe_url(cur)}'.")
+            time.sleep(0.25)
     elif st == "verify_page_loaded":
         page.wait_for_load_state("domcontentloaded", timeout=timeout)
         if expected:
@@ -177,7 +223,11 @@ def main() -> int:
                     page.on(
                         "console",
                         lambda msg: diagnostics["console_errors"].append(mask_secrets(str(msg.text), secrets))
-                        if msg.type == "error" and len(diagnostics["console_errors"]) < 10
+                        if (
+                            msg.type == "error"
+                            and len(diagnostics["console_errors"]) < 10
+                            and not (block_assets and "net::ERR_FAILED" in str(msg.text))
+                        )
                         else None,
                     )
                     page.on(
